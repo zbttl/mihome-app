@@ -1,0 +1,51 @@
+name: Publish verified security release
+on:
+  push:
+    branches:
+      - package-security-v0.4.0-20261227
+    paths:
+      - '.github/workflows/publish-security-release.yml'
+permissions:
+  actions: read
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'zbttl/mihome-app'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: zbttl/mihome-app
+    steps:
+      - name: Download and verify the already built artifact
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download 52111642928 --repo "$GH_REPO" --name mihome-gpui-0.4.0-security-win64 --dir package
+          cd package
+          test -f mihome-gpui.exe
+          test -d assets/brand
+          test -n "$(find assets/brand -type f -print -quit)"
+          grep -F 'Source commit: 8c459fbd44ad30e28936f15fb2a4535aac1f2a92' BUILD-INFO.txt
+          printf '%s  %s\n' 'df8ebea1de198a3d90e7214cec370b9337d35e0c84115c8eeb80dac0aab90a67' mihome-gpui.exe | sha256sum -c -
+          sha256sum -c SHA256SUMS.txt
+          zip -q -r ../mihome-gpui-0.4.0-security-win64.zip .
+          cd ..
+          sha256sum mihome-gpui-0.4.0-security-win64.zip > SHA256SUMS.txt
+      - name: Publish the verified package on the fork
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'EOF'
+          Windows x64 portable build of v0.4.0 with credential security fixes.
+          
+          - Session data protected by Windows DPAPI; fail closed if protection fails.
+          - Remove sensitive credential logging.
+          - Restrict authenticated HTTPS destinations and validate redirects.
+          - Built from commit 8c459fbd44ad30e28936f15fb2a4535aac1f2a92. The Windows security CI passed 44 tests.
+          - Unsigned custom build. Extract the entire ZIP before launching mihome-gpui.exe. Actual Xiaomi-account login and device control have not been tested.
+          
+          This release belongs to the fork, not the upstream project.
+          EOF
+          gh release create v0.4.0-security.1 --repo "$GH_REPO" --target 8c459fbd44ad30e28936f15fb2a4535aac1f2a92 --title 'v0.4.0-security.1 – Windows x64' --notes-file release-notes.md mihome-gpui-0.4.0-security-win64.zip SHA256SUMS.txt
+          gh release view v0.4.0-security.1 --repo "$GH_REPO" --json url,tagName,assets,isDraft
