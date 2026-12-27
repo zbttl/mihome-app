@@ -90,25 +90,50 @@ pub fn load() -> Option<Session> {
             return serde_json::from_slice(&plain).ok();
         }
     }
-    serde_json::from_str(&raw).ok()
+    let session: Session = serde_json::from_str(&raw).ok()?;
+    // Migrate legacy plaintext when the user has requested encryption.
+    if crate::settings::Settings::load().encrypt_session {
+        if let Err(e) = save(&session) {
+            eprintln!("[session] 旧会话保护失败，请重新登录: {e}");
+            return None;
+        }
+    }
+    Some(session)
 }
 
 pub fn save(s: &Session) -> std::io::Result<()> {
-    std::fs::create_dir_all(dir())?;
-    let plain = serde_json::to_vec_pretty(s).unwrap_or_default();
-    let encrypt = crate::settings::Settings::load().encrypt_session;
-    if encrypt {
-        if let Some(secret) = crate::dpapi::protect(&plain) {
-            use base64::Engine;
-            let env = serde_json::json!({
-                "enc": "dpapi",
-                "v": 1,
-                "data": base64::engine::general_purpose::STANDARD.encode(secret),
-            });
-            return std::fs::write(path(), serde_json::to_vec_pretty(&env).unwrap_or_default());
-        }
-    }
-    std::fs::write(path(), plain)
+    save_to(&path(), s, crate::settings::Settings::load().encrypt_session, crate::dpapi::protect)
+}
+
+fn save_to(path: &std::path::Path, s: &Session, encrypt: bool,
+    protect: impl FnOnce(&[u8]) -> Option<Vec<u8>>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let plain = serde_json::to_vec_pretty(s).map_err(|_| Error::new(ErrorKind::InvalidData, "会话序列化失败"))?;
+    let data = if encrypt {
+        let Some(secret) = protect(&plain) else {
+            // Preserve a previous encrypted session, but remove a legacy plaintext
+            // copy rather than leaving secrets on disk under an enabled policy.
+            match std::fs::read(path) {
+                Ok(raw) => {
+                    let encrypted = serde_json::from_slice::<serde_json::Value>(&raw).ok()
+                        .is_some_and(|v| v.get("enc").and_then(|x| x.as_str()) == Some("dpapi")
+                            && v.get("data").and_then(|x| x.as_str()).is_some());
+                    if !encrypted { std::fs::remove_file(path)?; }
+                }
+                Err(e) if e.kind() == ErrorKind::NotFound => {},
+                Err(e) => return Err(e),
+            }
+            return Err(Error::new(ErrorKind::Other, "DPAPI 加密失败：未保存明文会话，本次仍可使用，重启可能需要重新登录"));
+        };
+        use base64::Engine;
+        let env = serde_json::json!({ "enc": "dpapi", "v": 1,
+            "data": base64::engine::general_purpose::STANDARD.encode(secret) });
+        serde_json::to_vec_pretty(&env).map_err(|_| Error::new(ErrorKind::InvalidData, "会话序列化失败"))?
+    } else {
+        plain // explicit user opt-out only
+    };
+    if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+    std::fs::write(path, data)
 }
 
 pub fn clear() {
@@ -153,4 +178,30 @@ pub fn now_ms() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+    #[test]
+    fn dpapi_failure_does_not_write_plaintext_and_removes_legacy_plaintext() {
+        let dir = std::env::temp_dir().join(format!("mihome-session-security-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("session.json");
+        let session = Session { service_token: "synthetic-token".into(), ..Default::default() };
+        assert!(save_to(&file, &session, true, |_| None).is_err());
+        assert!(!file.exists());
+        std::fs::write(&file, serde_json::to_vec(&session).unwrap()).unwrap();
+        assert!(save_to(&file, &session, true, |_| None).is_err());
+        assert!(!file.exists());
+        save_to(&file, &session, true, |_| Some(vec![42])).unwrap();
+        let ciphertext = std::fs::read(&file).unwrap();
+        assert!(!String::from_utf8_lossy(&ciphertext).contains("synthetic-token"));
+        assert!(save_to(&file, &session, true, |_| None).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), ciphertext);
+        // The existing explicit encryption-off choice is preserved, not used as a fallback.
+        save_to(&file, &session, false, |_| panic!("must not encrypt explicit opt-out")).unwrap();
+        assert!(std::fs::read_to_string(&file).unwrap().contains("synthetic-token"));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

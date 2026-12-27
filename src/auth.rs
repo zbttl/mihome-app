@@ -103,7 +103,7 @@ fn strip_start(b: &str) -> &str {
 }
 
 fn parse_json(b: &str) -> Result<Value, String> {
-    serde_json::from_str(strip_start(b)).map_err(|e| format!("响应不是 JSON ({}): {}", e, &b[..b.len().min(300)]))
+    serde_json::from_str(strip_start(b)).map_err(|e| format!("响应不是 JSON（第 {} 行，第 {} 列）", e.line(), e.column()))
 }
 
 fn ua_mihome(device_id: &str, user_id: &str) -> String {
@@ -245,6 +245,29 @@ impl Context {
 
 // ---------------------------------------------------------------- HTTP 基础
 
+// Only Xiaomi account/IoT/health API endpoints may receive credentials. Do not
+// accept a URL merely because its text contains a Xiaomi hostname.
+pub(crate) fn trusted_credential_url(raw: &str) -> Result<reqwest::Url, String> {
+    let denied = || "拒绝向不受信任的地址发送凭据".to_string();
+    let url = reqwest::Url::parse(raw).map_err(|_| denied())?;
+    let host = url.host_str().unwrap_or_default();
+    let trusted = ["account.xiaomi.com", "account.mi.com", "api.io.mi.com", "hlth.io.mi.com"]
+        .iter().any(|domain| host == *domain || host.ends_with(&format!(".{domain}")))
+        || host == "sts-hlth.io.mi.com";
+    if url.scheme() != "https" || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty() || url.password().is_some() || !trusted
+    {
+        return Err(denied());
+    }
+    Ok(url)
+}
+
+pub(crate) fn trusted_redirect(base: &reqwest::Url, location: &str) -> Result<reqwest::Url, String> {
+    let next = base.join(location).map_err(|_| "拒绝向不受信任的地址发送凭据".to_string())?;
+    trusted_credential_url(next.as_str())
+}
+
+
 async fn get(
     client: &reqwest::Client,
     url: &str,
@@ -252,12 +275,12 @@ async fn get(
     timeout: u64,
 ) -> Result<reqwest::Response, String> {
     client
-        .get(url)
+        .get(trusted_credential_url(url)?)
         .header("User-Agent", ua)
         .timeout(Duration::from_secs(timeout))
         .send()
         .await
-        .map_err(|e| format!("网络错误: {}", e))
+        .map_err(|e| format!("网络错误: {}", e.without_url()))
 }
 
 async fn post_form(
@@ -273,7 +296,7 @@ async fn post_form(
         .collect::<Vec<_>>()
         .join("&");
     let mut rb = client
-        .post(url)
+        .post(trusted_credential_url(url)?)
         .header("User-Agent", ua)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .timeout(Duration::from_secs(30))
@@ -281,7 +304,7 @@ async fn post_form(
     for (k, v) in extra {
         rb = rb.header(*k, *v);
     }
-    rb.send().await.map_err(|e| format!("网络错误: {}", e))
+    rb.send().await.map_err(|e| format!("网络错误: {}", e.without_url()))
 }
 
 // ---------------------------------------------------------------- 登录步骤
@@ -294,7 +317,7 @@ async fn step1(client: &reqwest::Client, ctx: &mut Context, device_id: &str) -> 
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
     // nonce 偶尔只在 extension-pragma 头里
     let hdr_nonce = r
         .headers()
@@ -303,7 +326,7 @@ async fn step1(client: &reqwest::Client, ctx: &mut Context, device_id: &str) -> 
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.get("nonce").map(num_to_string))
         .unwrap_or_default();
-    let body = r.text().await.map_err(|e| e.to_string())?;
+    let body = r.text().await.map_err(|e| e.without_url().to_string())?;
     let v = parse_json(&body)?;
     ctx.apply(&v);
     if ctx.nonce.is_empty() && !hdr_nonce.is_empty() {
@@ -343,7 +366,7 @@ async fn step2_password(
         .and_then(|s| serde_json::from_str::<Value>(s).ok())
         .and_then(|v| v.get("nonce").map(num_to_string))
         .unwrap_or_default();
-    let body = r.text().await.map_err(|e| e.to_string())?;
+    let body = r.text().await.map_err(|e| e.without_url().to_string())?;
     let v = parse_json(&body)?;
     ctx.apply(&v);
     if ctx.nonce.is_empty() && !hdr_nonce.is_empty() {
@@ -360,6 +383,7 @@ async fn finish_login_raw(
     location: &str,
     device_id: &str,
 ) -> Result<Session, String> {
+    trusted_credential_url(location)?;
     let url = if ctx.ssecurity.is_empty() || ctx.nonce.is_empty() {
         location.to_string()
     } else {
@@ -372,13 +396,13 @@ async fn finish_login_raw(
         )
     };
     let r = client
-        .get(&url)
+        .get(trusted_credential_url(&url)?)
         .header("User-Agent", ua_mihome(device_id, &ctx.user_id))
         .header("Content-Type", "application/x-www-form-urlencoded")
         .timeout(Duration::from_secs(30))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.without_url().to_string())?;
     let status = r.status();
     let setc: Vec<String> = r
         .headers()
@@ -386,12 +410,9 @@ async fn finish_login_raw(
         .iter()
         .map(|v| v.to_str().unwrap_or("?").to_string())
         .collect();
-    let body = r.text().await.unwrap_or_default();
+    let _ = r.text().await;
     if std::env::var("MIH_DEBUG").is_ok() {
-        for c in &setc {
-            eprintln!("[sts-cookie] {}", &c[..c.len().min(120)]);
-        }
-        eprintln!("[sts] GET {} -> {} body={}", url, status.as_u16(), &body[..body.len().min(200)]);
+        eprintln!("[sts] HTTP {} · {} cookies received", status.as_u16(), setc.len());
     }
 
     let origin = {
@@ -413,7 +434,7 @@ async fn finish_login_raw(
     if token.is_none() {
         // 兜底 1：不带 clientSign 直接再取一次 location（cookie 登录时服务端不需要签名）
         if let Ok(r3) = client
-            .get(location)
+            .get(trusted_credential_url(location)?)
             .header("User-Agent", ua_mihome(device_id, &ctx.user_id))
             .header("Content-Type", "application/x-www-form-urlencoded")
             .timeout(Duration::from_secs(30))
@@ -428,7 +449,7 @@ async fn finish_login_raw(
     if token.is_none() {
         // 兜底 2：POST 一次
         let r2 = client
-            .post(&url)
+            .post(trusted_credential_url(&url)?)
             .header("User-Agent", ua_mihome(device_id, &ctx.user_id))
             .header("Content-Type", "application/x-www-form-urlencoded")
             .header("x-xiaomi-protocal-flag-cli", "PROTOCAL-HTTP2")
@@ -436,22 +457,20 @@ async fn finish_login_raw(
             .body("")
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| e.without_url().to_string())?;
         let _ = r2.text().await;
         cookies = jar_cookies(jar, &[&origin, LOGIN_HOST, API_HOST_CN]);
         token = pick_service_token(&cookies, SID);
     }
 
     if std::env::var("MIH_DEBUG").is_ok() {
-        let names: Vec<String> = cookies.iter().map(|(k, _)| k.clone()).collect();
-        eprintln!("[jar] {} cookies={:?} token={:?}", cookies.len(), names, token.as_ref().map(|t| &t[..t.len().min(16)]));
+        eprintln!("[jar] {} cookies · token present={}", cookies.len(), token.is_some());
     }
     let token = token.ok_or_else(|| {
         format!(
-            "拿不到 serviceToken（HTTP {}，sid={}）。响应片段：{}",
+            "拿不到 serviceToken（HTTP {}，sid={}）",
             status.as_u16(),
-            SID,
-            &body[..body.len().min(300)]
+            SID
         )
     })?;
 
@@ -523,15 +542,14 @@ async fn login_via_cookies_raw(
 ) -> Result<Session, String> {
     let v = step1(client, ctx, device_id).await?;
     if std::env::var("MIH_DEBUG").is_ok() {
-        eprintln!("[step1] code={:?} sec={} nonce={} loc={}", v.get("code"), &ctx.ssecurity[..ctx.ssecurity.len().min(12)], &ctx.nonce[..ctx.nonce.len().min(12)], v.get("location").and_then(|l| l.as_str()).unwrap_or(""));
+        eprintln!("[step1] code={:?} · security present={} · nonce present={}", v.get("code").and_then(|c| c.as_i64()), !ctx.ssecurity.is_empty(), !ctx.nonce.is_empty());
     }
     let code = v.get("code").and_then(|c| c.as_i64()).unwrap_or(-1);
     let location = v.get("location").and_then(|l| l.as_str()).unwrap_or_default();
     if code != 0 || location.is_empty() {
         return Err(format!(
-            "当前 cookie 未登录（code={}, description={}）",
-            code,
-            v.get("description").and_then(|d| d.as_str()).unwrap_or("")
+            "当前 cookie 未登录（code={}）",
+            code
         ));
     }
     finish_login_raw(client, jar, ctx, location, device_id).await
@@ -579,7 +597,7 @@ async fn otp_start(
         LOGIN_HOST, sid, context
     );
     let r1 = get(client, &list_url, &ua, 30).await?;
-    let body = r1.text().await.map_err(|e| e.to_string())?;
+    let body = r1.text().await.map_err(|e| e.without_url().to_string())?;
     let flag = parse_json(&body)
         .ok()
         .and_then(|v| v.get("flag").and_then(|f| f.as_i64()))
@@ -640,18 +658,16 @@ async fn otp_verify(
         ("_json".to_string(), "true".to_string()),
     ];
     let r = post_form(client, &url, &ua, &form, &[]).await?;
-    let body = r.text().await.map_err(|e| e.to_string())?;
+    let body = r.text().await.map_err(|e| e.without_url().to_string())?;
     let v = parse_json(&body)?;
     let mut location = v.get("location").and_then(|l| l.as_str()).unwrap_or_default().to_string();
     if location.is_empty() {
         return Err(format!(
-            "验证码校验未通过：{}",
-            &body[..body.len().min(300)]
+            "验证码校验未通过（code={:?}）",
+            v.get("code").and_then(|c| c.as_i64())
         ));
     }
-    if !location.starts_with("http") {
-        location = format!("{}{}", LOGIN_HOST, location);
-    }
+    location = trusted_redirect(&trusted_credential_url(LOGIN_HOST)?, &location)?.to_string();
     // 跟随 location（不自动跟随重定向，手动取 Location 头）
     let r2 = get(client, &location, &ua, 30).await?;
     let next = r2
@@ -661,11 +677,7 @@ async fn otp_verify(
         .map(|s| s.to_string());
     let _ = r2.text().await;
     if let Some(n) = next {
-        let abs = if n.starts_with("http") {
-            n
-        } else {
-            format!("{}{}", LOGIN_HOST, n)
-        };
+        let abs = trusted_redirect(&trusted_credential_url(&location)?, &n)?.to_string();
         // confirmUrl 参数
         let mut confirm = None;
         if let Some((_, q)) = abs.split_once('?') {
@@ -753,12 +765,12 @@ async fn api_call(client: &reqwest::Client, s: &Session, path: &str, data: Value
     )
     .await?;
     let status = r.status();
-    let body = r.text().await.map_err(|e| e.to_string())?;
+    let body = r.text().await.map_err(|e| e.without_url().to_string())?;
     if status.as_u16() == 403 {
         return Err("403：serviceToken 无效或已过期".into());
     }
     if !status.is_success() {
-        return Err(format!("HTTP {}: {}", status.as_u16(), &body[..body.len().min(300)]));
+        return Err(format!("HTTP {}", status.as_u16()));
     }
     parse_json(&body)
 }
@@ -823,10 +835,10 @@ pub async fn do_qr_start(app: &App) -> Result<Value, String> {
         LOGIN_HOST, SID, callback
     );
     let r = get(&client, &url, &ua_mihome(&device_id, ""), 30).await?;
-    let body = r.text().await.map_err(|e| e.to_string())?;
+    let body = r.text().await.map_err(|e| e.without_url().to_string())?;
     let v = parse_json(&body)?;
     if v.get("code").and_then(|c| c.as_i64()) != Some(0) {
-        return Err(format!("二维码获取失败: {}", &body[..body.len().min(300)]));
+        return Err(format!("二维码获取失败（code={:?}）", v.get("code").and_then(|c| c.as_i64())));
     }
     let lp = v
         .get("lp")
@@ -838,12 +850,14 @@ pub async fn do_qr_start(app: &App) -> Result<Value, String> {
     if lp.is_empty() || qr.is_empty() {
         return Err("二维码响应缺字段".into());
     }
+    trusted_credential_url(&lp)?;
+    trusted_credential_url(&qr)?;
     lock(app).pending_qr = Some(lp.clone());
     // 直接把二维码图片取回来转成 data URL：避免 WebView 对远端图片的
     // referrer/CSP 限制，也避免二维码地址被浏览器缓存成旧图。
     let mut qr_image = String::new();
     if let Ok(resp) = client
-        .get(&qr)
+        .get(trusted_credential_url(&qr)?)
         .header(reqwest::header::USER_AGENT, ua_mihome(&device_id, ""))
         .timeout(Duration::from_secs(20))
         .send()
@@ -895,6 +909,7 @@ where
         let st = lock(app);
         (st.client.clone(), st.jar.clone(), device_id_of(&st))
     };
+    trusted_credential_url(lp)?;
     let r = match get(&client, lp, &ua_mihome(&device_id, ""), 40).await {
         Ok(r) => r,
         Err(_) => return Ok(json!({"state": "waiting"})),
@@ -1019,8 +1034,8 @@ pub async fn do_pwd_login(app: &App, user: &str, password: &str) -> Result<Value
     }
 
     Err(format!(
-        "登录未完成：{}",
-        serde_json::to_string(&v2).unwrap_or_default()
+        "登录未完成（code={:?}）",
+        v2.get("code").and_then(|c| c.as_i64())
     ))
 }
 
@@ -1369,10 +1384,7 @@ async fn verify_session(client: &reqwest::Client, s: &Session) -> Result<(), Str
     .await?;
     match v.get("code").and_then(|c| c.as_i64()) {
         Some(0) => Ok(()),
-        Some(c) => Err(format!(
-            "code={c} {}",
-            v.get("message").and_then(|m| m.as_str()).unwrap_or("")
-        )),
+        Some(c) => Err(format!("code={c}")),
         None => Err("响应缺少 code".into()),
     }
 }
@@ -1506,6 +1518,32 @@ mod tests {
             pending_qr: None,
             log: std::collections::VecDeque::new(),
         }))
+    }
+
+    #[test]
+    fn invalid_json_does_not_disclose_response() {
+        let err = parse_json("secret-test-cookie-123").unwrap_err();
+        assert!(!err.contains("secret-test-cookie-123"));
+    }
+
+    #[test]
+    fn credential_destinations_require_https_and_exact_domain_boundaries() {
+        for url in ["https://account.xiaomi.com/pass/serviceLogin", "https://lp.account.xiaomi.com/longPolling/login", "https://sts.api.io.mi.com/sts", "https://sts-hlth.io.mi.com/healthapp/sts", "https://hlth.io.mi.com/app/v1"] {
+            assert!(trusted_credential_url(url).is_ok(), "expected trusted: {url}");
+        }
+        for url in ["https://account.xiaomi.com.evil.invalid/", "https://evil.invalid/?next=account.xiaomi.com", "https://account.xiaomi.com@evil.invalid/", "https://evil@account.xiaomi.com/", "http://account.xiaomi.com/", "https://account.xiaomi.com:8443/", "https://evilaccount.xiaomi.com/", "https://127.0.0.1/", "file:///tmp/session.json"] {
+            assert!(trusted_credential_url(url).is_err(), "expected denied: {url}");
+        }
+    }
+
+    #[test]
+    fn every_redirect_is_resolved_then_validated() {
+        let base = trusted_credential_url("https://account.xiaomi.com/pass/serviceLogin").unwrap();
+        assert_eq!(trusted_redirect(&base, "/identity/list").unwrap().host_str(), Some("account.xiaomi.com"));
+        assert!(trusted_redirect(&base, "https://sts-hlth.io.mi.com/healthapp/sts").is_ok());
+        for location in ["//evil.invalid/", "https://evil.invalid/", "http://account.xiaomi.com/", "https://account.xiaomi.com.evil.invalid/"] {
+            assert!(trusted_redirect(&base, location).is_err());
+        }
     }
 
     #[test]

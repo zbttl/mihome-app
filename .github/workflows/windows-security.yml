@@ -1,0 +1,22 @@
+name: Windows security regression
+on:
+  push:
+    branches: [main, security-hardening-v0.4.0]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Rust toolchain
+        run: rustc --version; cargo --version
+      - name: Protocol and DPAPI regressions
+        run: cargo test --locked --lib
+      - name: Native GUI tests
+        run: cargo test --locked --manifest-path src-gpui/Cargo.toml

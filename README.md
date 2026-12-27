@@ -1,6 +1,6 @@
 # 米家设备 · 原生仪器台（mihome-gpui）
 
-一个用 **Rust + GPUI Kit** 写的 Windows 原生米家设备桌面客户端：登录小米账号，在本机查看并控制充电站、计量插座、手环健康与 10 号 Ultra 充电器。全部请求由本机直连 `account.xiaomi.com` / `api.io.mi.com`，不经过任何第三方服务器。
+一个用 **Rust + GPUI Kit** 写的 Windows 原生米家设备桌面客户端：登录小米账号，在本机查看并控制充电站、计量插座、手环健康与 10 号 Ultra 充电器。账号与设备请求由本机直连小米账号、MIoT 与健康服务；公开设备规格、产品素材另有查询端点，BLE 充电器也可走本机蓝牙或本地服务。
 
 > 本项目与小米 / 米家官方无关，仅使用账号自身权限访问自己的数据。仓库不包含任何真实账号会话、设备 DID 或真实健康数据截图。
 
@@ -10,7 +10,9 @@
 
 ## 下载
 
-前往 [Releases](https://github.com/qingkong9579/mihome-app/releases/latest) 下载 **v0.4.0 Windows x64** 预编译包：
+本 fork 的安全修复不包含在上游原有 v0.4.0 安装包中；请从本 fork 源码构建或使用本 fork 验证后的构建产物。
+
+上游原版：前往 [Releases](https://github.com/qingkong9579/mihome-app/releases/latest) 下载 **v0.4.0 Windows x64** 预编译包：
 
 | 资产 | 说明 |
 | --- | --- |
@@ -68,7 +70,8 @@ cargo test --lib
 
 数据目录按以下顺序取第一个可写位置：`MIHOME_DATA_DIR`（显式指定）→ `%LOCALAPPDATA%\mihome-app` → `%TEMP%\mihome-app` → exe 旁 `data\`。这些文件均已列入 `.gitignore`，不会进入仓库；清除本机数据可在设置中操作，或手动删除 `%LOCALAPPDATA%\mihome-app`（会同时退出登录）。
 
-- 会话默认用当前 Windows 用户的 DPAPI 加密后再落盘；开关切换会立即按新策略重写或移除当前文件。
+- 会话默认用当前 Windows 用户的 DPAPI 加密后再落盘；加密失败会报错且不写入明文，旧的明文会话会被移除，既有密文会话保留。默认加密开启时，旧明文会话会在读取时尝试安全迁移。仅用户明确关闭加密时才允许明文保存。
+- 登录、换票、健康接口的携带凭据请求校验 HTTPS 和受信任的小米域名；每次跳转都重新校验目的地。调试输出仅保留状态、数量等非凭据元数据，不输出 Cookie、Token、登录响应或带签名的 URL。
 - 程序不保存明文密码；登录凭据只在本机使用。本客户端为非官方项目，登录频繁触发风控时请稍后再试。
 
 ## 项目结构

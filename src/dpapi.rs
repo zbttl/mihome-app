@@ -38,7 +38,7 @@ extern "system" {
 
 const UI_FORBIDDEN: u32 = 0x1;
 
-/// 加密任意字节；失败返回 None（调用方回退到明文，避免把人锁在门外）。
+/// 加密任意字节；失败返回 None；调用方必须停止保存，不得回退到明文。
 pub fn protect(plain: &[u8]) -> Option<Vec<u8>> {
     let blob_in = DataBlob {
         cb_data: plain.len() as u32,
@@ -102,4 +102,15 @@ pub fn unprotect(secret: &[u8]) -> Option<Vec<u8>> {
         LocalFree(blob_out.pb_data as *mut c_void);
     }
     Some(out)
+}
+
+#[cfg(all(test, windows))]
+mod security_tests {
+    #[test]
+    fn dpapi_round_trips_synthetic_credentials() {
+        let plain = b"synthetic-session-token-not-a-real-secret";
+        let encrypted = super::protect(plain).expect("Windows DPAPI encryption failed");
+        assert_ne!(encrypted.as_slice(), plain);
+        assert_eq!(super::unprotect(&encrypted).as_deref(), Some(plain.as_slice()));
+    }
 }

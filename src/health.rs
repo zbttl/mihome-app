@@ -192,7 +192,7 @@ impl Health {
             .connect_timeout(std::time::Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .expect("build health HTTP client without redirects");
         Health {
             client,
             cookies: BTreeMap::new(),
@@ -256,21 +256,21 @@ impl Health {
 
     async fn get(&mut self, url: &str, ua: &str, form: bool) -> Result<(u16, String), String> {
         // 手动跟随跳转：/sts 的 Set-Cookie 可能落在中间 3xx 响应上
-        let mut cur = url.to_string();
+        let mut cur = crate::auth::trusted_credential_url(url)?;
         let mut last_status = 0u16;
         let mut last_body = String::new();
         for _ in 0..6 {
-            self.note(format!("GET {}", cur.split('?').next().unwrap_or(&cur)));
+            self.note(format!("GET {}", cur.host_str().unwrap_or_default()));
             let mut req = self
                 .client
-                .get(&cur)
+                .get(cur.clone())
                 .header("User-Agent", ua)
                 .header("Cookie", self.cookie_header())
                 .header("Accept", "*/*");
             if form {
                 req = req.header("Content-Type", "application/x-www-form-urlencoded");
             }
-            let res = req.send().await.map_err(|e| format!("请求失败: {e}"))?;
+            let res = req.send().await.map_err(|e| format!("请求失败: {}", e.without_url()))?;
             let status = res.status().as_u16();
             let loc = res
                 .headers()
@@ -278,14 +278,12 @@ impl Health {
                 .and_then(|v| v.to_str().ok())
                 .map(|s| s.to_string());
             self.absorb(&res);
-            let body = res.text().await.map_err(|e| format!("读取响应失败: {e}"))?;
+            let body = res.text().await.map_err(|e| format!("读取响应失败: {}", e.without_url()))?;
             last_status = status;
             last_body = body;
             if (300..400).contains(&status) {
                 if let Some(l) = loc {
-                    let base = reqwest::Url::parse(&cur).map_err(|e| e.to_string())?;
-                    let next = base.join(&l).map_err(|e| e.to_string())?;
-                    cur = next.to_string();
+                    cur = crate::auth::trusted_redirect(&cur, &l)?;
                     continue;
                 }
             }
@@ -317,7 +315,7 @@ impl Health {
         // 1) 账号级 ssecurity
         let (st, body) = self.get(LOGIN_IO, &ua_io, false).await?;
         let r = Self::parse_json(&body).map_err(|e| format!("serviceLogin(xiaomiio) {e}"))?;
-        self.note(format!("xiaomiio code={}", r.get("code").cloned().unwrap_or(Value::Null)));
+        self.note(format!("xiaomiio code={:?}", r.get("code").and_then(|v| v.as_i64())));
         if let Some(s) = r.get("ssecurity").and_then(|v| v.as_str()) {
             if !s.is_empty() {
                 self.ssecurity = s.to_string();
@@ -325,6 +323,7 @@ impl Health {
         }
         if let Some(loc) = r.get("location").and_then(|v| v.as_str()) {
             if loc.starts_with("http") {
+                crate::auth::trusted_credential_url(loc)?;
                 let _ = self.get(loc, &ua_io, false).await;
             }
         }
@@ -343,7 +342,8 @@ impl Health {
             }
         }
         self.note(format!("miothealth code={code} loc={}", !loc.is_empty()));
-        if code == 0 && loc.starts_with("http") {
+        if code == 0 && !loc.is_empty() {
+            crate::auth::trusted_credential_url(&loc)?;
             // nonce 可能是数字（1611027559497458688），也可能是字符串
             let nonce_val = r.get("nonce").cloned().unwrap_or(Value::Null);
             let nonce = match &nonce_val {
@@ -424,7 +424,7 @@ impl Health {
                 .body(body)
         };
         if std::env::var("MIH_HEALTH_DEBUG").is_ok() {
-            eprintln!("[health] token={}... url={}", &self.service_token.chars().take(12).collect::<String>(), url);
+            eprintln!("[health] request method={} · token present={}", method, !self.service_token.is_empty());
         }
         let res = req
             .header("User-Agent", ua)
@@ -432,11 +432,11 @@ impl Health {
             .header("x-xiaomi-protocal-flag-cli", "PROTOCAL-HTTP2")
             .send()
             .await
-            .map_err(|e| format!("健康接口请求失败: {e}"))?;
+            .map_err(|e| format!("健康接口请求失败: {}", e.without_url()))?;
         let status = res.status().as_u16();
-        let body = res.text().await.map_err(|e| e.to_string())?;
+        let body = res.text().await.map_err(|e| e.without_url().to_string())?;
         if status != 200 {
-            return Err(format!("HTTP {status}: {}", body.chars().take(200).collect::<String>()));
+            return Err(format!("HTTP {status}"));
         }
         let plain = zi4_decrypt(&body, &nonce, &self.ssecurity);
         Self::parse_json(&plain).map_err(|e| format!("解密后{e}"))
@@ -470,9 +470,8 @@ impl Health {
                 };
                 if r.get("code").and_then(|v| v.as_i64()).unwrap_or(-1) != 0 {
                     return Err(format!(
-                        "{key}: code={} {}",
-                        r.get("code").cloned().unwrap_or(Value::Null),
-                        r.get("message").and_then(|v| v.as_str()).unwrap_or("")
+                        "{key}: code={:?}",
+                        r.get("code").and_then(|v| v.as_i64())
                     ));
                 }
                 let res = r.get("result").cloned().unwrap_or(json!({}));
@@ -581,5 +580,19 @@ impl Health {
             "today_steps": today_steps,
             "last_sleep_hours": last_night,
         }))
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_untrusted_cookie_destination_before_request() {
+        let mut h = Health::new();
+        h.cookies.insert("serviceToken".into(), "synthetic-token".into());
+        let err = h.get("http://127.0.0.1:9/", "test", false).await.unwrap_err();
+        assert_eq!(err, "拒绝向不受信任的地址发送凭据");
+        assert!(h.log.is_empty());
     }
 }
