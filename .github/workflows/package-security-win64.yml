@@ -1,0 +1,53 @@
+name: Windows x64 security build
+on:
+  push:
+    branches: [package-security-v0.4.0-20261227]
+permissions:
+  contents: read
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 50
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_TARGET_DIR: ${{ github.workspace }}\target
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          ref: 8c459fbd44ad30e28936f15fb2a4535aac1f2a92
+          persist-credentials: false
+      - name: Verify source and build release
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $actual = (git rev-parse HEAD).Trim()
+          if ($actual -ne '8c459fbd44ad30e28936f15fb2a4535aac1f2a92') { throw 'Source SHA mismatch' }
+          rustc --version
+          cargo --version
+          cargo build --locked --release --manifest-path src-gpui/Cargo.toml
+          if ($LASTEXITCODE -ne 0) { throw "cargo build failed: $LASTEXITCODE" }
+      - name: Package executable and runtime assets
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $exe = Join-Path $env:CARGO_TARGET_DIR 'release\mihome-gpui.exe'
+          if (-not (Test-Path $exe -PathType Leaf)) { throw 'EXE absent' }
+          $bytes = [IO.File]::ReadAllBytes($exe)
+          if ($bytes.Length -lt 1024 -or [BitConverter]::ToUInt16($bytes,0) -ne 0x5A4D) { throw 'Invalid MZ header' }
+          $pe = [BitConverter]::ToInt32($bytes,0x3C)
+          if ([BitConverter]::ToUInt32($bytes,$pe) -ne 0x4550 -or [BitConverter]::ToUInt16($bytes,$pe+4) -ne 0x8664) { throw 'Not a Windows x64 PE file' }
+          New-Item -ItemType Directory -Path package,package\assets | Out-Null
+          Copy-Item $exe package\mihome-gpui.exe
+          Copy-Item assets\brand package\assets\brand -Recurse
+          Copy-Item LICENSE,README.md package
+          if (@(Get-ChildItem package\assets\brand -File -Recurse).Count -eq 0) { throw 'Missing runtime assets' }
+          @('Mihome GPUI Windows x64 v0.4.0 security-fixed','Source commit: 8c459fbd44ad30e28936f15fb2a4535aac1f2a92','Unsigned custom build. Extract all files before launching mihome-gpui.exe.') | Set-Content -Encoding utf8 package\BUILD-INFO.txt
+          Get-FileHash package\mihome-gpui.exe -Algorithm SHA256 | ForEach-Object { "$($_.Hash.ToLower())  mihome-gpui.exe" } | Set-Content -Encoding ascii package\SHA256SUMS.txt
+          Get-Content package\SHA256SUMS.txt
+          Write-Host "Windows x64 PE verified: $($bytes.Length) bytes"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mihome-gpui-0.4.0-security-win64
+          path: package/
+          if-no-files-found: error
+          retention-days: 30
